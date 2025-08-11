@@ -1,0 +1,183 @@
+#!/bin/bash
+
+# A wrapper script to run Ghidra analyses inside a Docker container.
+# Supports optional rootfs and custom output directory.
+
+set -euo pipefail
+
+DOCKER_IMAGE="ghidra-decompiler"
+
+print_usage() {
+  cat <<EOF
+Usage: $0 <analysis> [--rootfs <path>] [--out <dir>] [--project <dir>] <binary1> [binary2 ...]
+
+Analysis:
+  decompile            Run scripts/decompile.py and emit basename.decompile
+  decompile_with_libs  Run scripts/decompile_with_libs.py and emit basename.decompile_with_libs
+
+Options:
+  --rootfs <path>      Optional root filesystem directory to resolve shared libs.
+  --out <dir>          Output directory (default: current directory).
+  --project <dir>      Persistent Ghidra project directory to cache imported files.
+
+Examples:
+  $0 decompile ./bin/app ./bin/other
+  $0 decompile_with_libs --rootfs ./rootfs --out ./out --project ./ghidra-cache /usr/sbin/httpd /usr/bin/lighttpd
+EOF
+}
+
+ROOTFS_DIR=""
+OUT_DIR="$(pwd)"
+CACHE_PROJECT_DIR=""
+
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --rootfs)
+      [[ $# -ge 2 ]] || { echo "Error: --rootfs requires a path" >&2; exit 1; }
+      ROOTFS_DIR="$2"; shift 2;;
+    --out|--outdir|--output-dir)
+      [[ $# -ge 2 ]] || { echo "Error: --out requires a path" >&2; exit 1; }
+      OUT_DIR="$2"; shift 2;;
+    --project)
+      [[ $# -ge 2 ]] || { echo "Error: --project requires a path" >&2; exit 1; }
+      CACHE_PROJECT_DIR="$2"; shift 2;;
+    -h|--help)
+      print_usage; exit 0;;
+    --) shift; break;;
+    -*)
+      echo "Unknown option: $1" >&2; print_usage; exit 1;;
+    *) POSITIONAL+=("$1"); shift;;
+  esac
+done
+
+set -- "${POSITIONAL[@]:-}"
+
+# Require <analysis> and at least one <binary>
+if [[ $# -lt 2 ]]; then
+  print_usage; exit 1
+fi
+
+ANALYSIS="$1"; shift
+TARGET_INPUTS=("$@")
+
+# Map analysis to script name and validate
+case "$ANALYSIS" in
+  decompile)
+    SCRIPT_NAME="decompile.py";;
+  decompile_with_libs)
+    SCRIPT_NAME="decompile_with_libs.py";;
+  *)
+    echo "Error: Unsupported analysis '$ANALYSIS'" >&2; exit 1;;
+esac
+
+# Normalize rootfs if provided
+if [[ -n "$ROOTFS_DIR" ]]; then
+  [[ -d "$ROOTFS_DIR" ]] || { echo "Error: Rootfs directory not found at '$ROOTFS_DIR'" >&2; exit 1; }
+  ROOTFS_DIR=$(cd "$ROOTFS_DIR"; pwd)
+fi
+
+# Normalize and validate project cache dir
+if [[ -n "$CACHE_PROJECT_DIR" ]]; then
+  mkdir -p "$CACHE_PROJECT_DIR" || true
+  if ! CACHE_PROJECT_DIR=$(cd "$CACHE_PROJECT_DIR" 2>/dev/null && pwd); then
+    echo "Warning: --project path is not accessible; falling back to ephemeral project" >&2
+    CACHE_PROJECT_DIR=""
+  else
+    if ! ( tmpfile="$CACHE_PROJECT_DIR/.qlyz_write_test.$$"; echo test >"$tmpfile" && rm -f "$tmpfile" ); then
+      echo "Warning: --project directory is not writable; falling back to ephemeral project" >&2
+      CACHE_PROJECT_DIR=""
+    fi
+  fi
+fi
+
+# Normalize and validate OUT_DIR
+mkdir -p "$OUT_DIR" || { echo "Error: failed to create output directory '$OUT_DIR'" >&2; exit 1; }
+if ! ( test -w "$OUT_DIR" ); then
+  echo "Error: output directory is not writable: '$OUT_DIR'" >&2
+  exit 1
+fi
+OUT_DIR=$(cd "$OUT_DIR"; pwd)
+
+# Resolve all targets and compute planned outputs
+declare -a RESOLVED_PATHS CONTAINER_PATHS BASENAMES TARGET_DIRS IN_ROOTFS_FLAGS
+for t in "${TARGET_INPUTS[@]}"; do
+  TARGET_IN_ROOTFS=0
+  if [[ -f "$t" ]]; then
+    TF=$(cd "$(dirname "$t")"; pwd)/$(basename "$t")
+  else
+    if [[ -n "$ROOTFS_DIR" ]]; then
+      CANDIDATE_PATH="${ROOTFS_DIR%/}/${t#/}"
+      if [[ -f "$CANDIDATE_PATH" ]]; then
+        TF=$(cd "$(dirname "$CANDIDATE_PATH")"; pwd)/$(basename "$CANDIDATE_PATH")
+        TARGET_IN_ROOTFS=1
+      else
+        echo "Error: File not found at '$t' (also not in rootfs '${ROOTFS_DIR}')" >&2
+        exit 1
+      fi
+    else
+      echo "Error: File not found at '$t'" >&2
+      exit 1
+    fi
+  fi
+  TD=$(dirname "$TF"); TN=$(basename "$TF"); BN="$TN"
+  if [[ $TARGET_IN_ROOTFS -eq 1 ]]; then
+    CP="/rootfs/${TF#${ROOTFS_DIR}/}"
+  else
+    CP="/work/${TN}"
+  fi
+  RESOLVED_PATHS+=("$TF")
+  CONTAINER_PATHS+=("$CP")
+  BASENAMES+=("$BN")
+  TARGET_DIRS+=("$TD")
+  IN_ROOTFS_FLAGS+=("$TARGET_IN_ROOTFS")
+done
+
+# Report planned outputs
+echo "--------------------------------------------------"
+echo "qlyz: Running '$ANALYSIS' with Ghidra in Docker"
+echo "  Output dir: ${OUT_DIR}"
+if [[ -n "$CACHE_PROJECT_DIR" ]]; then
+  echo "  Cache project: ${CACHE_PROJECT_DIR}"
+fi
+for i in "${!RESOLVED_PATHS[@]}"; do
+  echo "  Source Binary: ${RESOLVED_PATHS[$i]}"
+  echo "    -> Will produce: ${OUT_DIR}/${BASENAMES[$i]}.${ANALYSIS}"
+done
+echo "--------------------------------------------------"
+
+# Build base docker args (shared across runs)
+BASE_ARGS=(
+  --rm
+  --user $(id -u):$(id -g)
+  -e HOME=/tmp
+  -e ANALYSIS="${ANALYSIS}"
+  -e SCRIPT_NAME="${SCRIPT_NAME}"
+  -e OUT_DIR=/out
+  -v "${OUT_DIR}":/out
+)
+if [[ -n "$CACHE_PROJECT_DIR" ]]; then
+  BASE_ARGS+=( -e PROJECT_DIR=/proj -e PROJECT_NAME=qlyz-cache -e PERSIST_PROJECT=1 -v "${CACHE_PROJECT_DIR}":/proj )
+fi
+if [[ -n "$ROOTFS_DIR" ]]; then
+  BASE_ARGS+=( -e ROOTFS_DIR=/rootfs -v "${ROOTFS_DIR}":/rootfs:ro )
+fi
+
+# Run per-target
+status=0
+for i in "${!RESOLVED_PATHS[@]}"; do
+  TD="${TARGET_DIRS[$i]}"; CP="${CONTAINER_PATHS[$i]}"; BN="${BASENAMES[$i]}"; INR="${IN_ROOTFS_FLAGS[$i]}"
+  DOCKER_ARGS=( "${BASE_ARGS[@]}" )
+  if [[ "$INR" -eq 0 ]]; then
+    DOCKER_ARGS+=( -v "${TD}":/work )
+  fi
+  docker run "${DOCKER_ARGS[@]}" "${DOCKER_IMAGE}" "${CP}"
+  out_path="${OUT_DIR}/${BN}.${ANALYSIS}"
+  if [[ -s "$out_path" ]]; then
+    echo "✅ ${ANALYSIS} completed: $out_path"
+  else
+    echo "❌ ${ANALYSIS} failed: $out_path not created" >&2
+    status=1
+  fi
+done
+exit $status
