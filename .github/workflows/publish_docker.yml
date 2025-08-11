@@ -13,6 +13,7 @@ jobs:
             run: |
                   sudo apt-get update;
                   sudo apt-get install -yy curl jq
+          - uses: actions/checkout@v4
 
           - name: Get next version
             uses: reecetech/version-increment@2023.10.1
