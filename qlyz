@@ -9,10 +9,10 @@ DOCKER_IMAGE="ghidra-decompiler"
 
 print_usage() {
   cat <<EOF
-Usage: $0 <analysis> [--rootfs <path>] [--out <dir>] [--project <dir>] <binary1> [binary2 ...]
+Usage: $0 [<analysis>] [--rootfs <path>] [--out <dir>] [--project <dir>] <binary1> [binary2 ...]
 
 Analysis:
-  decompile            Run scripts/decompile.py and emit basename.decompile
+  decompile            Run scripts/decompile.py and emit basename.decompile (default)
   decompile_with_libs  Run scripts/decompile_with_libs.py and emit basename.decompile_with_libs
 
 Options:
@@ -21,7 +21,7 @@ Options:
   --project <dir>      Persistent Ghidra project directory to cache imported files.
 
 Examples:
-  $0 decompile ./bin/app ./bin/other
+  $0 ./bin/app ./bin/other                   # defaults to decompile
   $0 decompile_with_libs --rootfs ./rootfs --out ./out --project ./ghidra-cache /usr/sbin/httpd /usr/bin/lighttpd
 EOF
 }
@@ -29,6 +29,7 @@ EOF
 ROOTFS_DIR=""
 OUT_DIR="$(pwd)"
 CACHE_PROJECT_DIR=""
+JOBS=4
 
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
@@ -42,6 +43,9 @@ while [[ $# -gt 0 ]]; do
     --project)
       [[ $# -ge 2 ]] || { echo "Error: --project requires a path" >&2; exit 1; }
       CACHE_PROJECT_DIR="$2"; shift 2;;
+    --jobs|-j)
+      [[ $# -ge 2 ]] || { echo "Error: --jobs requires a value" >&2; exit 1; }
+      JOBS="$2"; shift 2;;
     -h|--help)
       print_usage; exit 0;;
     --) shift; break;;
@@ -53,12 +57,24 @@ done
 
 set -- "${POSITIONAL[@]:-}"
 
-# Require <analysis> and at least one <binary>
-if [[ $# -lt 2 ]]; then
+# Require at least one <binary>
+if [[ $# -lt 1 ]]; then
   print_usage; exit 1
 fi
 
-ANALYSIS="$1"; shift
+# Determine analysis: if first arg matches a known analysis, use it; otherwise default to decompile
+case "${1:-}" in
+  decompile|decompile_with_libs)
+    ANALYSIS="$1"; shift;;
+  *)
+    ANALYSIS="decompile";;
+esac
+
+# Now require at least one <binary>
+if [[ $# -lt 1 ]]; then
+  print_usage; exit 1
+fi
+
 TARGET_INPUTS=("$@")
 
 # Map analysis to script name and validate
@@ -163,20 +179,44 @@ if [[ -n "$ROOTFS_DIR" ]]; then
   BASE_ARGS+=( -e ROOTFS_DIR=/rootfs -v "${ROOTFS_DIR}":/rootfs:ro )
 fi
 
-# Run per-target
+# Run per-target in parallel, up to $JOBS at a time
 status=0
+declare -a pids
+active=0
 for i in "${!RESOLVED_PATHS[@]}"; do
   TD="${TARGET_DIRS[$i]}"; CP="${CONTAINER_PATHS[$i]}"; BN="${BASENAMES[$i]}"; INR="${IN_ROOTFS_FLAGS[$i]}"
   DOCKER_ARGS=( "${BASE_ARGS[@]}" )
   if [[ "$INR" -eq 0 ]]; then
     DOCKER_ARGS+=( -v "${TD}":/work )
   fi
-  docker run "${DOCKER_ARGS[@]}" "${DOCKER_IMAGE}" "${CP}"
-  out_path="${OUT_DIR}/${BN}.${ANALYSIS}"
-  if [[ -s "$out_path" ]]; then
-    echo "✅ ${ANALYSIS} completed: $out_path"
-  else
-    echo "❌ ${ANALYSIS} failed: $out_path not created" >&2
+  (
+    docker run "${DOCKER_ARGS[@]}" "${DOCKER_IMAGE}" "${CP}"
+    out_path="${OUT_DIR}/${BN}.${ANALYSIS}"
+    if [[ -s "$out_path" ]]; then
+      echo "✅ ${ANALYSIS} completed: $out_path"
+      exit 0
+    else
+      echo "❌ ${ANALYSIS} failed: $out_path not created" >&2
+      exit 1
+    fi
+  ) &
+  pids+=( $! )
+  active=$((active+1))
+  if (( active >= JOBS )); then
+    wait -n
+    # Clean up finished jobs
+    for idx in "${!pids[@]}"; do
+      if ! kill -0 "${pids[$idx]}" 2>/dev/null; then
+        unset 'pids[$idx]'
+        active=$((active-1))
+      fi
+    done
+  fi
+done
+
+# Wait for all jobs and aggregate status
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
     status=1
   fi
 done

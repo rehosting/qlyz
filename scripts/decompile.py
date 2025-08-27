@@ -25,6 +25,26 @@ addr_set = AddressSet()
 for f in funcs:
     addr_set.add(f.getEntryPoint())
 
+def _should_skip(function, c_code):
+    # Skip thunks
+    try:
+        if function.isThunk():
+            return True
+    except Exception:
+        pass
+    # Skip empty or erroring functions
+    if not c_code or not c_code.strip():
+        return True
+    s = c_code
+    if ("FAILED to decompile" in s or
+        "Bad instruction" in s or
+        "Truncating control flow" in s or
+        "halt_baddata" in s or
+        "Unable to disassemble EXTERNAL block location" in s or
+        "halt_baddata();" in s):
+        return True
+    return False
+
 class DecompileCallback(QCallback):
     def __init__(self, program):
         QCallback.__init__(self)
@@ -46,6 +66,8 @@ class DecompileCallback(QCallback):
             results = di.decompileFunction(function, 120, monitor)
             if results.decompileCompleted() and results.getDecompiledFunction() is not None:
                 c_code = results.getDecompiledFunction().getC()
+                if _should_skip(function, c_code):
+                    return None
                 entry_offset = function.getEntryPoint().getOffset()
                 return (entry_offset, c_code + "\n" )
             else:
